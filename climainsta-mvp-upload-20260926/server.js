@@ -291,7 +291,7 @@ function technicianRecordForNotice(notice) {
   return technicians.find(item => String(item.telegramId || '').trim() === String(technicianId).trim()) || null;
 }
 
-async function sendPaidNoticeToTechnician(notice) {
+async function sendPaidNoticeToTechnician(notice, { notifyGroup = true } = {}) {
   const technician = technicianRecordForNotice(notice);
   const groupId = process.env.TELEGRAM_TECHNICIANS_CHAT_ID;
   const privateChatId = String(technician?.telegramId || '').trim();
@@ -315,7 +315,7 @@ async function sendPaidNoticeToTechnician(notice) {
       reply_markup: { inline_keyboard: [[{ text: '✅ Marcar trabajo terminado', callback_data: `finish:${notice.id}` }]] }
     });
   }
-  if (groupId) {
+  if (groupId && notifyGroup) {
     const groupText = privateChatId
       ? `💳 Pago confirmado para ${notice.id}. Los datos completos se han enviado por privado al técnico asignado.`
       : `⚠️ Pago confirmado para ${notice.id}, pero falta el Telegram privado del técnico asignado. Completa su ficha en Administración.`;
@@ -519,6 +519,21 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/api/admin/dashboard') {
     if (!adminAuthorized(req)) return reply(res, 401, { ok: false, error: 'No autorizado' });
     return reply(res, 200, { ok: true, dashboard: buildAdminDashboard() });
+  }
+  if (req.method === 'POST' && url.pathname.startsWith('/api/admin/notices/') && url.pathname.endsWith('/resend-telegram')) {
+    if (!adminAuthorized(req)) return reply(res, 401, { ok: false, error: 'No autorizado' });
+    const noticeId = decodeURIComponent(url.pathname.split('/')[4]);
+    const notice = notices.find(item => item.id === noticeId);
+    if (!notice) return reply(res, 404, { ok: false, error: 'Aviso no encontrado' });
+    if (notice.status !== 'paid') return reply(res, 409, { ok: false, error: 'Solo se puede reenviar un aviso pagado y aún no finalizado' });
+    try {
+      const result = await sendPaidNoticeToTechnician(notice, { notifyGroup: false });
+      if (!result.privateSent) return reply(res, 409, { ok: false, error: 'No se pudo enviar el mensaje privado. Revisa el ID de Telegram del técnico.' });
+      return reply(res, 200, { ok: true, message: 'Mensaje privado reenviado al técnico' });
+    } catch (error) {
+      console.error('[telegram resend]', error.message);
+      return reply(res, 502, { ok: false, error: 'Telegram no pudo enviar el mensaje' });
+    }
   }
   if (req.method === 'POST' && url.pathname === '/api/admin/technicians') {
     if (!adminAuthorized(req)) return reply(res, 401, { ok: false, error: 'No autorizado' });
