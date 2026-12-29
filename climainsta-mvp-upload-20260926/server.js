@@ -217,6 +217,8 @@ async function sendCustomerSatisfactionEmail(notice) {
     '--climainsta_satisfaction--'
   ].join('\r\n');
   await gmail.users.messages.send({ userId: 'me', requestBody: { raw: encodeMessage(raw) } });
+  notice.satisfactionSentAt = new Date().toISOString();
+  saveAllData();
   console.log('[gmail] Encuesta de satisfacción enviada a', notice.email);
 }
 
@@ -533,6 +535,20 @@ const server = http.createServer(async (req, res) => {
     } catch (error) {
       console.error('[telegram resend]', error.message);
       return reply(res, 502, { ok: false, error: 'Telegram no pudo enviar el mensaje' });
+    }
+  }
+  if (req.method === 'POST' && url.pathname.startsWith('/api/admin/notices/') && url.pathname.endsWith('/resend-satisfaction')) {
+    if (!adminAuthorized(req)) return reply(res, 401, { ok: false, error: 'No autorizado' });
+    const noticeId = decodeURIComponent(url.pathname.split('/')[4]);
+    const notice = notices.find(item => item.id === noticeId);
+    if (!notice) return reply(res, 404, { ok: false, error: 'Aviso no encontrado' });
+    if (notice.status !== 'completed') return reply(res, 409, { ok: false, error: 'El aviso todavía no está finalizado' });
+    try {
+      await sendCustomerSatisfactionEmail(notice);
+      return reply(res, 200, { ok: true, message: 'Email de valoración enviado' });
+    } catch (error) {
+      console.error('[gmail satisfaction resend]', error.message);
+      return reply(res, 502, { ok: false, error: `No se pudo enviar el email: ${error.message}` });
     }
   }
   if (req.method === 'POST' && url.pathname === '/api/admin/technicians') {
