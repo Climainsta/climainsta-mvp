@@ -169,6 +169,25 @@ async function sendNoTechnicianFollowUpEmail(notice) {
   return { sent: true };
 }
 
+async function sendCancellationConfirmationEmail(notice) {
+  const gmail = gmailClient();
+  if (!gmail || !notice.email) {
+    console.error('[gmail] Confirmación de cancelación no configurada');
+    return { sent: false, reason: 'gmail_api_not_configured' };
+  }
+  const baseUrl = process.env.PUBLIC_BASE_URL || 'https://climainsta-mvp.onrender.com';
+  const reactivateUrl = `${baseUrl}/aviso/reactivar?notice_id=${encodeURIComponent(notice.id)}`;
+  const closeUrl = `${baseUrl}/aviso/cerrar-definitivamente?notice_id=${encodeURIComponent(notice.id)}`;
+  const safeName = String(notice.name || '').replace(/[<>&]/g, '');
+  const subject = `Climainsta · Confirma el cierre de tu aviso ${notice.id}`;
+  const text = `Hola ${safeName},\n\nHemos recibido una solicitud para cancelar tu aviso ${notice.id}. Si fue un error y todavía necesitas un técnico, reactiva el aviso aquí: ${reactivateUrl}\n\nSi quieres cerrarlo definitivamente, confirma aquí: ${closeUrl}\n\nClimainsta`;
+  const html = `<!doctype html><html><body style="margin:0;background:#f3f8fa;font-family:Arial,sans-serif;color:#17324d"><div style="max-width:600px;margin:24px auto;background:#fff;border:1px solid #dce8ef;border-radius:16px;overflow:hidden"><div style="padding:18px;text-align:center;background:#fff"><img src="${baseUrl}/LogoClimainsta2.png" alt="Climainsta" style="width:360px;max-width:95%;height:auto"></div><div style="background:#087f8c;color:#fff;padding:24px 28px"><div style="font-size:12px;letter-spacing:1px;text-transform:uppercase;opacity:.85">Confirmación necesaria</div><h1 style="font-size:25px;margin:8px 0 0">¿Quieres cerrar tu aviso?</h1></div><div style="padding:28px"><p>Hola ${safeName},</p><p>Hemos recibido una solicitud para cancelar tu aviso <strong>${notice.id}</strong>.</p><p>Si fue un error y todavía necesitas un técnico, puedes reactivar la búsqueda:</p><p style="text-align:center;margin:26px 0"><a href="${reactivateUrl}" style="display:inline-block;background:#087f8c;color:#fff;text-decoration:none;font-weight:700;padding:14px 20px;border-radius:9px">Reactivar aviso</a></p><p style="text-align:center"><a href="${closeUrl}" style="color:#688096">Cerrar definitivamente el aviso</a></p><div style="margin-top:26px;padding-top:18px;border-top:1px solid #dce8ef;font-size:12px;color:#688096">Aviso ${notice.id}<br>Climainsta · Tu técnico de clima, al instante.</div></div></div></body></html>`;
+  const raw = [`From: ${process.env.GMAIL_USER}`, `To: ${notice.email}`, `Subject: ${encodeMimeWord(subject)}`, 'Content-Type: multipart/alternative; boundary="climainsta_cancel"', 'MIME-Version: 1.0', '', '--climainsta_cancel', 'Content-Type: text/plain; charset="UTF-8"', 'Content-Transfer-Encoding: 8bit', '', text, '--climainsta_cancel', 'Content-Type: text/html; charset="UTF-8"', 'Content-Transfer-Encoding: 8bit', '', html, '--climainsta_cancel--'].join('\r\n');
+  await gmail.users.messages.send({ userId: 'me', requestBody: { raw: encodeMessage(raw) } });
+  console.log('[gmail] Confirmación de cancelación enviada a', notice.email);
+  return { sent: true };
+}
+
 async function sendCustomerPaymentConfirmationEmail(notice) {
   const gmail = gmailClient();
   if (!gmail || !notice.email) {
@@ -540,11 +559,38 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(page('Aviso no encontrado', 'No hemos encontrado ese aviso.'));
     }
+    notice.status = 'awaiting_cancel_confirmation';
+    notice.cancelRequestedAt = new Date().toISOString();
+    saveAllData();
+    try { await sendCancellationConfirmationEmail(notice); } catch (error) { console.error('[gmail cancelación]', error.message); }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(page('Comprueba tu email', 'Te hemos enviado un correo para confirmar si quieres cerrar definitivamente el aviso o reactivar la búsqueda.'));
+  }
+  if (req.method === 'GET' && url.pathname === '/aviso/reactivar') {
+    const notice = notices.find(item => item.id === url.searchParams.get('notice_id'));
+    if (!notice) return res.end(page('Aviso no encontrado', 'No hemos encontrado ese aviso.'));
+    if (!['awaiting_cancel_confirmation', 'cancelled'].includes(notice.status)) return res.end(page('Aviso activo', 'Este aviso ya está siendo gestionado.'));
+    notice.status = 'searching';
+    notice.cancelRequestedAt = null;
+    notice.cancelledAt = null;
+    notice.noResponseNotifiedAt = null;
+    notice.etaWindowClosed = false;
+    notice.followUpDueAt = new Date(Date.now() + NO_TECHNICIAN_FOLLOW_UP_MS).toISOString();
+    technicianResponses.delete(notice.id);
+    saveAllData();
+    try { await sendTelegramNotice(notice); } catch (error) { console.error('[telegram reactivación]', error.message); }
+    scheduleNoTechnicianFollowUp(notice);
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(page('Aviso reactivado', 'Hemos reactivado tu aviso y seguimos buscando un técnico disponible.'));
+  }
+  if (req.method === 'GET' && url.pathname === '/aviso/cerrar-definitivamente') {
+    const notice = notices.find(item => item.id === url.searchParams.get('notice_id'));
+    if (!notice) return res.end(page('Aviso no encontrado', 'No hemos encontrado ese aviso.'));
     notice.status = 'cancelled';
     notice.cancelledAt = new Date().toISOString();
     saveAllData();
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    return res.end(page('Aviso cancelado', 'Hemos cerrado tu aviso. Si necesitas ayuda más adelante, puedes crear uno nuevo.'));
+    return res.end(page('Aviso cerrado', 'Tu aviso se ha cerrado definitivamente. Si necesitas ayuda más adelante, puedes crear uno nuevo.'));
   }
   if (req.method === 'GET' && url.pathname === '/api/notices') return reply(res, 200, { notices });
   if (req.method === 'GET' && url.pathname === '/api/admin/dashboard') {
@@ -580,6 +626,18 @@ const server = http.createServer(async (req, res) => {
       console.error('[telegram aviso resend]', error.message);
       return reply(res, 502, { ok: false, error: 'Telegram no pudo enviar el aviso' });
     }
+  }
+  if (req.method === 'POST' && url.pathname.startsWith('/api/admin/notices/') && url.pathname.endsWith('/send-cancel-confirmation')) {
+    if (!adminAuthorized(req)) return reply(res, 401, { ok: false, error: 'No autorizado' });
+    const noticeId = decodeURIComponent(url.pathname.split('/')[4]);
+    const notice = notices.find(item => item.id === noticeId);
+    if (!notice) return reply(res, 404, { ok: false, error: 'Aviso no encontrado' });
+    if (notice.status !== 'cancelled') return reply(res, 409, { ok: false, error: 'Este aviso no está cancelado' });
+    notice.status = 'awaiting_cancel_confirmation';
+    notice.cancelRequestedAt = new Date().toISOString();
+    saveAllData();
+    try { await sendCancellationConfirmationEmail(notice); return reply(res, 200, { ok: true, message: 'Email de confirmación enviado' }); }
+    catch (error) { console.error('[gmail cancelación resend]', error.message); return reply(res, 502, { ok: false, error: 'No se pudo enviar el email' }); }
   }
   if (req.method === 'POST' && url.pathname.startsWith('/api/admin/notices/') && url.pathname.endsWith('/resend-satisfaction')) {
     if (!adminAuthorized(req)) return reply(res, 401, { ok: false, error: 'No autorizado' });
