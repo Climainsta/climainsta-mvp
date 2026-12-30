@@ -271,7 +271,8 @@ async function sendTelegramNotice(notice) {
     ]] } })
   });
   const result = await response.json();
-  return { sent: Boolean(result.ok), messageId: result.result?.message_id || null };
+  if (!result.ok) console.error('[telegram aviso]', notice.id, result.description || 'respuesta no válida');
+  return { sent: Boolean(result.ok), messageId: result.result?.message_id || null, error: result.ok ? null : result.description || 'Telegram rechazó el mensaje' };
 }
 
 async function telegramApi(method, payload) {
@@ -563,6 +564,21 @@ const server = http.createServer(async (req, res) => {
     } catch (error) {
       console.error('[telegram resend]', error.message);
       return reply(res, 502, { ok: false, error: 'Telegram no pudo enviar el mensaje' });
+    }
+  }
+  if (req.method === 'POST' && url.pathname.startsWith('/api/admin/notices/') && url.pathname.endsWith('/resend-new-telegram')) {
+    if (!adminAuthorized(req)) return reply(res, 401, { ok: false, error: 'No autorizado' });
+    const noticeId = decodeURIComponent(url.pathname.split('/')[4]);
+    const notice = notices.find(item => item.id === noticeId);
+    if (!notice) return reply(res, 404, { ok: false, error: 'Aviso no encontrado' });
+    if (!['searching', 'no_technician_response'].includes(notice.status)) return reply(res, 409, { ok: false, error: 'Este aviso ya no está en búsqueda de técnico' });
+    try {
+      const result = await sendTelegramNotice(notice);
+      if (!result.sent) return reply(res, 502, { ok: false, error: result.error || 'Telegram no pudo enviar el aviso' });
+      return reply(res, 200, { ok: true, message: 'Aviso reenviado al grupo de técnicos' });
+    } catch (error) {
+      console.error('[telegram aviso resend]', error.message);
+      return reply(res, 502, { ok: false, error: 'Telegram no pudo enviar el aviso' });
     }
   }
   if (req.method === 'POST' && url.pathname.startsWith('/api/admin/notices/') && url.pathname.endsWith('/resend-satisfaction')) {
