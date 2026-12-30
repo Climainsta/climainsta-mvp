@@ -18,3 +18,19 @@ services:
         sync: false
       - key: MAIL_FROM
         sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: PUBLIC_BASE_URL
+        value: https://climainsta-mvp.onrender.com
+      - key: ADMIN_PANEL_TOKEN
+        sync: false
+      - key: REVIEW_TOKEN_SECRET
+        sync: false
+      - key: GMAIL_USER
+        sync: false
+      - key: GMAIL_CLIENT_ID
+        sync: false
+      - key: GMAIL_CLIENT_SECRET
+        sync: false
+      - key: GMAIL_REFRESH_TOKEN
+        sync: false

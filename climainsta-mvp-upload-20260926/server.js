@@ -1,6 +1,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { google } = require('googleapis');
 const Stripe = require('stripe');
 const { Pool } = require('pg');
@@ -17,6 +18,7 @@ const NO_TECHNICIAN_FOLLOW_UP_MS = 15 * 60 * 1000;
 let notices = [];
 let technicians = [];
 let reviews = [];
+const processedStripeEvents = new Set();
 const technicianResponses = new Map();
 try {
   if (fs.existsSync(DATA_FILE)) {
@@ -37,12 +39,15 @@ async function initializeDatabase() {
   await databasePool.query("CREATE TABLE IF NOT EXISTS climainsta_state (id INTEGER PRIMARY KEY, notices JSONB NOT NULL DEFAULT '[]')");
   await databasePool.query("CREATE TABLE IF NOT EXISTS climainsta_technicians (id TEXT PRIMARY KEY, data JSONB NOT NULL)");
   await databasePool.query("CREATE TABLE IF NOT EXISTS climainsta_reviews (id BIGSERIAL PRIMARY KEY, notice_id TEXT UNIQUE NOT NULL, data JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())");
+  await databasePool.query("CREATE TABLE IF NOT EXISTS climainsta_stripe_events (event_id TEXT PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())");
   const result = await databasePool.query('SELECT notices FROM climainsta_state WHERE id = 1');
   if (result.rows[0]?.notices) notices = result.rows[0].notices;
   const technicianResult = await databasePool.query('SELECT data FROM climainsta_technicians ORDER BY data->>\'createdAt\' DESC');
   technicians = technicianResult.rows.map(row => row.data);
   const reviewResult = await databasePool.query('SELECT data FROM climainsta_reviews ORDER BY created_at DESC');
   reviews = reviewResult.rows.map(row => row.data);
+  const stripeEventResult = await databasePool.query('SELECT event_id FROM climainsta_stripe_events');
+  stripeEventResult.rows.forEach(row => processedStripeEvents.add(row.event_id));
   console.log('[data] Base de datos Neon conectada');
 }
 async function persistDatabase() {
@@ -78,6 +83,35 @@ function encodeMessage(message) {
 
 function encodeMimeWord(value) {
   return `=?UTF-8?B?${Buffer.from(value, 'utf8').toString('base64')}?=`;
+}
+
+function reviewTokenSecret() {
+  return process.env.REVIEW_TOKEN_SECRET || process.env.ADMIN_PANEL_TOKEN || process.env.STRIPE_WEBHOOK_SECRET || 'climainsta-review-secret-change-me';
+}
+
+function createReviewToken(noticeId) {
+  const payload = String(noticeId);
+  const signature = crypto.createHmac('sha256', reviewTokenSecret()).update(payload).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+function noticeIdFromReviewToken(token) {
+  const [noticeId, signature] = String(token || '').split('.');
+  if (!noticeId || !signature) return '';
+  const expected = crypto.createHmac('sha256', reviewTokenSecret()).update(noticeId).digest('base64url');
+  if (signature.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return '';
+  return noticeId;
+}
+
+async function claimStripeEvent(eventId) {
+  if (!eventId) return true;
+  if (!databasePool) {
+    if (processedStripeEvents.has(eventId)) return false;
+    processedStripeEvents.add(eventId);
+    return true;
+  }
+  const result = await databasePool.query('INSERT INTO climainsta_stripe_events (event_id) VALUES ($1) ON CONFLICT (event_id) DO NOTHING RETURNING event_id', [eventId]);
+  return result.rowCount === 1;
 }
 
 async function sendCustomerAssignmentEmail(notice, winner) {
@@ -229,9 +263,10 @@ async function sendCustomerSatisfactionEmail(notice) {
   const safeTechnician = String(notice.technician?.name || 'el técnico').replace(/[<>&]/g, '');
   const baseUrl = process.env.PUBLIC_BASE_URL || 'https://climainsta-mvp.onrender.com';
   const logoUrl = `${baseUrl}/LogoClimainsta2.png`;
-  const internalReviewUrl = `${baseUrl}/valoracion?notice_id=${encodeURIComponent(notice.id)}`;
-  const stars = [1, 2, 3, 4, 5].map(rating => `<a href="${baseUrl}/valoracion?notice_id=${encodeURIComponent(notice.id)}&rating=${rating}" style="display:inline-block;font-size:28px;text-decoration:none;color:#f39a3d;margin:0 3px">★</a>`).join('');
-  const text = `Hola ${safeName},\n\nEl trabajo de ${safeTechnician} para tu aviso ${notice.id} figura como terminado. Nos gustaría conocer tu experiencia: ${baseUrl}/valoracion?notice_id=${encodeURIComponent(notice.id)}\n\nGracias por confiar en Climainsta.`;
+  const reviewToken = createReviewToken(notice.id);
+  const internalReviewUrl = `${baseUrl}/valoracion?token=${encodeURIComponent(reviewToken)}`;
+  const stars = [1, 2, 3, 4, 5].map(rating => `<a href="${baseUrl}/valoracion?token=${encodeURIComponent(reviewToken)}&rating=${rating}" style="display:inline-block;font-size:28px;text-decoration:none;color:#f39a3d;margin:0 3px">★</a>`).join('');
+  const text = `Hola ${safeName},\n\nEl trabajo de ${safeTechnician} para tu aviso ${notice.id} figura como terminado. Nos gustaría conocer tu experiencia: ${internalReviewUrl}\n\nGracias por confiar en Climainsta.`;
   const html = `<!doctype html><html><body style="margin:0;background:#f3f8fa;font-family:Arial,sans-serif;color:#17324d"><div style="max-width:600px;margin:24px auto;background:#fff;border:1px solid #dce8ef;border-radius:16px;overflow:hidden"><div style="padding:18px;text-align:center;background:#fff"><img src="${logoUrl}" alt="Climainsta" style="width:360px;max-width:95%;height:auto"></div><div style="background:#087f8c;color:#fff;padding:24px 28px"><div style="font-size:12px;letter-spacing:1px;text-transform:uppercase;opacity:.85">Servicio finalizado</div><h1 style="font-size:25px;margin:8px 0 0">¿Qué tal ha ido?</h1></div><div style="padding:28px"><p>Hola ${safeName},</p><p>El técnico <strong>${safeTechnician}</strong> ha indicado que ha terminado el servicio de <strong>${safeService}</strong>.</p><p>Tu opinión nos ayuda a mejorar y a reconocer el trabajo de nuestros técnicos.</p><div style="text-align:center;margin:24px 0">${stars}</div><p style="text-align:center;margin:0 0 24px;color:#688096;font-size:13px">Selecciona una valoración de 1 a 5 estrellas</p><p style="text-align:center"><a href="${internalReviewUrl}" style="display:inline-block;background:#f39a3d;color:#fff;text-decoration:none;font-weight:700;padding:14px 22px;border-radius:9px">Completar valoración</a></p><div style="margin-top:26px;padding-top:18px;border-top:1px solid #dce8ef;font-size:12px;color:#688096">Aviso ${notice.id}<br>Climainsta · Tu técnico de clima, al instante.</div></div></div></body></html>`;
   const raw = [
     `From: ${process.env.GMAIL_USER}`,
@@ -494,7 +529,8 @@ const server = http.createServer(async (req, res) => {
     return res.end(fs.readFileSync(logo));
   }
   if (req.method === 'GET' && url.pathname === '/valoracion') {
-    const noticeId = String(url.searchParams.get('notice_id') || '').trim();
+    const token = String(url.searchParams.get('token') || '').trim();
+    const noticeId = token ? noticeIdFromReviewToken(token) : String(url.searchParams.get('notice_id') || '').trim();
     const notice = notices.find(item => item.id === noticeId);
     if (!notice) return page('Valoración no disponible', 'No hemos encontrado el aviso asociado a este enlace.');
     const existing = reviews.find(item => item.noticeId === noticeId);
@@ -503,12 +539,13 @@ const server = http.createServer(async (req, res) => {
     const selected = Number(url.searchParams.get('rating'));
     const stars = [1, 2, 3, 4, 5].map(value => `<button type="button" class="star ${value === selected ? 'selected' : ''}" data-rating="${value}" aria-label="${value} estrellas">★</button>`).join('');
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    return res.end(`<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Valoración · Climainsta</title><style>body{margin:0;background:#f3f8fa;font-family:Arial,sans-serif;color:#17324d}.card{max-width:560px;margin:35px auto;padding:28px;background:#fff;border:1px solid #dce8ef;border-radius:16px}.logo{display:block;width:300px;max-width:90%;margin:0 auto 15px}.hero{background:#087f8c;color:#fff;padding:22px;border-radius:12px;text-align:center}.stars{text-align:center;margin:20px 0}.star{border:0;background:transparent;color:#cbd5da;font-size:42px;cursor:pointer;padding:2px}.star.selected,.star:hover{color:#f39a3d}.field{display:block;margin:15px 0;font-weight:700}.field span{display:block;margin-bottom:7px}.field select,.field textarea{width:100%;padding:11px;border:1px solid #cbdde6;border-radius:9px;font:inherit;box-sizing:border-box}.button{width:100%;border:0;border-radius:9px;background:#f39a3d;color:#fff;font-weight:700;padding:14px;font-size:16px;cursor:pointer}.muted{color:#688096;font-size:13px}</style></head><body><main class="card"><img class="logo" src="/LogoClimainsta2.png" alt="Climainsta"><div class="hero"><div style="font-size:12px;letter-spacing:1px">SERVICIO FINALIZADO</div><h1 style="margin:8px 0">¿Qué tal ha ido?</h1></div><p>Hola ${safe(notice.name)},</p><p>Valora el servicio del técnico <strong>${safe(notice.technician?.name || 'asignado')}</strong>.</p><form id="reviewForm"><input type="hidden" name="notice_id" value="${safe(noticeId)}"><input type="hidden" id="rating" name="rating" value="${selected >= 1 && selected <= 5 ? selected : ''}"><div class="stars">${stars}</div><label class="field"><span>Puntualidad</span><select name="punctuality" required><option value="">Selecciona una valoración</option><option>Muy mala</option><option>Mala</option><option>Correcta</option><option>Buena</option><option>Muy buena</option></select></label><label class="field"><span>Trato y comunicación</span><select name="communication" required><option value="">Selecciona una valoración</option><option>Muy mala</option><option>Mala</option><option>Correcta</option><option>Buena</option><option>Muy buena</option></select></label><label class="field"><span>Comentario</span><textarea name="comment" rows="4" maxlength="1000" placeholder="Cuéntanos brevemente cómo ha ido el servicio"></textarea></label><button class="button" type="submit">Enviar valoración</button><p id="message" class="muted"></p></form><p class="muted">Aviso ${safe(noticeId)} · Climainsta</p></main><script>const form=document.getElementById('reviewForm');const rating=document.getElementById('rating');document.querySelectorAll('.star').forEach(button=>button.addEventListener('click',()=>{rating.value=button.dataset.rating;document.querySelectorAll('.star').forEach(item=>item.classList.toggle('selected',Number(item.dataset.rating)<=Number(rating.value)))}));form.addEventListener('submit',async event=>{event.preventDefault();const message=document.getElementById('message');if(!rating.value){message.textContent='Selecciona entre 1 y 5 estrellas.';return}const response=await fetch('/api/reviews',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(form)))});const result=await response.json();if(!response.ok){message.textContent=result.error||'No se pudo guardar la valoración.';return}form.innerHTML='<h2>¡Gracias por tu valoración!</h2><p>La hemos guardado correctamente y nos ayuda a mejorar Climainsta.</p>'})</script></body></html>`);
+    return res.end(`<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Valoración · Climainsta</title><style>body{margin:0;background:#f3f8fa;font-family:Arial,sans-serif;color:#17324d}.card{max-width:560px;margin:35px auto;padding:28px;background:#fff;border:1px solid #dce8ef;border-radius:16px}.logo{display:block;width:300px;max-width:90%;margin:0 auto 15px}.hero{background:#087f8c;color:#fff;padding:22px;border-radius:12px;text-align:center}.stars{text-align:center;margin:20px 0}.star{border:0;background:transparent;color:#cbd5da;font-size:42px;cursor:pointer;padding:2px}.star.selected,.star:hover{color:#f39a3d}.field{display:block;margin:15px 0;font-weight:700}.field span{display:block;margin-bottom:7px}.field select,.field textarea{width:100%;padding:11px;border:1px solid #cbdde6;border-radius:9px;font:inherit;box-sizing:border-box}.button{width:100%;border:0;border-radius:9px;background:#f39a3d;color:#fff;font-weight:700;padding:14px;font-size:16px;cursor:pointer}.muted{color:#688096;font-size:13px}</style></head><body><main class="card"><img class="logo" src="/LogoClimainsta2.png" alt="Climainsta"><div class="hero"><div style="font-size:12px;letter-spacing:1px">SERVICIO FINALIZADO</div><h1 style="margin:8px 0">¿Qué tal ha ido?</h1></div><p>Hola ${safe(notice.name)},</p><p>Valora el servicio del técnico <strong>${safe(notice.technician?.name || 'asignado')}</strong>.</p><form id="reviewForm"><input type="hidden" name="notice_id" value="${safe(noticeId)}"><input type="hidden" name="review_token" value="${safe(token)}"><input type="hidden" id="rating" name="rating" value="${selected >= 1 && selected <= 5 ? selected : ''}"><div class="stars">${stars}</div><label class="field"><span>Puntualidad</span><select name="punctuality" required><option value="">Selecciona una valoración</option><option>Muy mala</option><option>Mala</option><option>Correcta</option><option>Buena</option><option>Muy buena</option></select></label><label class="field"><span>Trato y comunicación</span><select name="communication" required><option value="">Selecciona una valoración</option><option>Muy mala</option><option>Mala</option><option>Correcta</option><option>Buena</option><option>Muy buena</option></select></label><label class="field"><span>Comentario</span><textarea name="comment" rows="4" maxlength="1000" placeholder="Cuéntanos brevemente cómo ha ido el servicio"></textarea></label><button class="button" type="submit">Enviar valoración</button><p id="message" class="muted"></p></form><p class="muted">Aviso ${safe(noticeId)} · Climainsta</p></main><script>const form=document.getElementById('reviewForm');const rating=document.getElementById('rating');document.querySelectorAll('.star').forEach(button=>button.addEventListener('click',()=>{rating.value=button.dataset.rating;document.querySelectorAll('.star').forEach(item=>item.classList.toggle('selected',Number(item.dataset.rating)<=Number(rating.value)))}));form.addEventListener('submit',async event=>{event.preventDefault();const message=document.getElementById('message');if(!rating.value){message.textContent='Selecciona entre 1 y 5 estrellas.';return}const response=await fetch('/api/reviews',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(form)))});const result=await response.json();if(!response.ok){message.textContent=result.error||'No se pudo guardar la valoración.';return}form.innerHTML='<h2>¡Gracias por tu valoración!</h2><p>La hemos guardado correctamente y nos ayuda a mejorar Climainsta.</p>'})</script></body></html>`);
   }
   if (req.method === 'POST' && url.pathname === '/api/reviews') {
     try {
       const data = await bodyOf(req);
       const noticeId = String(data.notice_id || '').trim();
+      if (data.review_token && noticeIdFromReviewToken(data.review_token) !== noticeId) return reply(res, 403, { ok: false, error: 'Enlace de valoración no válido' });
       const notice = notices.find(item => item.id === noticeId);
       const rating = Number(data.rating);
       if (!notice) return reply(res, 404, { ok: false, error: 'Aviso no encontrado' });
@@ -592,7 +629,10 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(page('Aviso cerrado', 'Tu aviso se ha cerrado definitivamente. Si necesitas ayuda más adelante, puedes crear uno nuevo.'));
   }
-  if (req.method === 'GET' && url.pathname === '/api/notices') return reply(res, 200, { notices });
+  if (req.method === 'GET' && url.pathname === '/api/notices') {
+    if (!adminAuthorized(req)) return reply(res, 401, { ok: false, error: 'No autorizado' });
+    return reply(res, 200, { notices });
+  }
   if (req.method === 'GET' && url.pathname === '/api/admin/dashboard') {
     if (!adminAuthorized(req)) return reply(res, 401, { ok: false, error: 'No autorizado' });
     return reply(res, 200, { ok: true, dashboard: buildAdminDashboard() });
@@ -735,6 +775,10 @@ const server = http.createServer(async (req, res) => {
       if (!secret) return reply(res, 500, { ok: false, error: 'STRIPE_WEBHOOK_SECRET no configurado' });
       const stripe = new Stripe(process.env.STRIPE_SECRET_KEY.trim());
       const event = stripe.webhooks.constructEvent(payload, signature, secret);
+      if (!(await claimStripeEvent(event.id))) {
+        console.log('[stripe] Evento repetido ignorado:', event.id);
+        return reply(res, 200, { received: true, duplicate: true });
+      }
       if (event.type === 'checkout.session.completed') {
         const session = event.data.object;
         const notice = notices.find(item => item.id === session.metadata?.notice_id);
