@@ -630,6 +630,14 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/notices') {
     try {
       const data = await bodyOf(req);
+      const allowedServices = ['Aire acondicionado', 'Calefacción'];
+      const selectedService = String(data.service || '').trim();
+      const selectedDay = String(data.day || '').trim();
+      if (!allowedServices.includes(selectedService)) return reply(res, 400, { ok: false, error: 'Selecciona Aire acondicionado o Calefacción' });
+      if (!['weekday', 'weekend'].includes(selectedDay)) return reply(res, 400, { ok: false, error: 'Selecciona si el aviso es entre semana o fin de semana' });
+      data.service = selectedService;
+      data.day = selectedDay;
+      data.price = selectedDay === 'weekend' ? '75 €' : '69 €';
       const notice = { id: `CL-${Date.now().toString().slice(-6)}`, ...data, status: 'searching', createdAt: new Date().toISOString() };
     notice.followUpDueAt = new Date(Date.now() + NO_TECHNICIAN_FOLLOW_UP_MS).toISOString();
     notices.push(notice);
