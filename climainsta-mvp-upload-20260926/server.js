@@ -66,6 +66,12 @@ function saveAllData() {
   persistData();
   persistDatabase().catch(error => console.error('[data] No se pudo guardar en Neon:', error.message));
 }
+function recordNoticeEvent(notice, type, label, details = '') {
+  if (!notice) return;
+  if (!Array.isArray(notice.events)) notice.events = [];
+  notice.events.push({ id: `EV-${Date.now()}-${notice.events.length}`, type, label, details: String(details || ''), createdAt: new Date().toISOString() });
+  if (notice.events.length > 100) notice.events.splice(0, notice.events.length - 100);
+}
 databaseReady = initializeDatabase().catch(error => console.error('[data] No se pudo conectar a Neon:', error.message));
 const PORT = Number(process.env.PORT || 3000);
 
@@ -420,11 +426,13 @@ function closeTechnicianWindow(noticeId) {
   notice.status = 'technician_selected';
   notice.technician = winner.technician;
   notice.eta = winner.eta;
+  recordNoticeEvent(notice, 'technician_selected', 'Técnico seleccionado', `${winner.technician.name} · ${winner.eta} min`);
   saveAllData();
   console.log('[selection] Técnico seleccionado:', noticeId, winner.eta, 'min');
   console.log('[gmail] Preparando email a:', notice.email || '(sin email)');
   (async()=>{
     notice.paymentUrl = await createStripeCheckout(notice);
+    recordNoticeEvent(notice, 'checkout_created', 'Enlace de pago creado');
     saveAllData();
     await sendCustomerAssignmentEmail(notice, winner);
   })()
@@ -448,6 +456,7 @@ function scheduleNoTechnicianFollowUp(notice) {
     if (!current || current.status !== 'searching' || current.noResponseNotifiedAt) return;
     current.status = 'awaiting_customer_decision';
     current.noResponseNotifiedAt = new Date().toISOString();
+    recordNoticeEvent(current, 'no_technician_response', 'Sin respuesta de técnicos', 'Se envió email de seguimiento al cliente');
     saveAllData();
     try { await sendNoTechnicianFollowUpEmail(current); }
     catch (error) { console.error('[gmail seguimiento]', error.message); }
@@ -570,6 +579,7 @@ const server = http.createServer(async (req, res) => {
       if (reviews.some(item => item.noticeId === noticeId)) return reply(res, 409, { ok: false, error: 'Este aviso ya tiene una valoración' });
       const review = { id: `REV-${Date.now().toString().slice(-8)}`, noticeId, rating, punctuality: String(data.punctuality || '').trim(), communication: String(data.communication || '').trim(), comment: String(data.comment || '').trim().slice(0, 1000), technicianId: notice.technician?.id ?? null, technicianName: notice.technician?.name || 'Técnico', customerName: notice.name || '', createdAt: new Date().toISOString() };
       reviews.push(review);
+      recordNoticeEvent(notice, 'review_received', 'Valoración recibida', `${rating}/5 estrellas`);
       saveAllData();
       return reply(res, 201, { ok: true, review });
     } catch (error) { console.error('[api reviews]', error.message); return reply(res, 400, { ok: false, error: 'Datos de valoración no válidos' }); }
@@ -614,6 +624,7 @@ const server = http.createServer(async (req, res) => {
     }
     notice.status = 'awaiting_cancel_confirmation';
     notice.cancelRequestedAt = new Date().toISOString();
+    recordNoticeEvent(notice, 'cancel_requested', 'Solicitud de cancelación', 'Pendiente de confirmación por email');
     saveAllData();
     try { await sendCancellationConfirmationEmail(notice); } catch (error) { console.error('[gmail cancelación]', error.message); }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -629,6 +640,7 @@ const server = http.createServer(async (req, res) => {
     notice.noResponseNotifiedAt = null;
     notice.etaWindowClosed = false;
     notice.followUpDueAt = new Date(Date.now() + NO_TECHNICIAN_FOLLOW_UP_MS).toISOString();
+    recordNoticeEvent(notice, 'notice_reactivated', 'Aviso reactivado');
     technicianResponses.delete(notice.id);
     saveAllData();
     try { await sendTelegramNotice(notice); } catch (error) { console.error('[telegram reactivación]', error.message); }
@@ -641,6 +653,7 @@ const server = http.createServer(async (req, res) => {
     if (!notice) return res.end(page('Aviso no encontrado', 'No hemos encontrado ese aviso.'));
     notice.status = 'cancelled';
     notice.cancelledAt = new Date().toISOString();
+    recordNoticeEvent(notice, 'notice_cancelled', 'Aviso cerrado definitivamente');
     saveAllData();
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(page('Aviso cerrado', 'Tu aviso se ha cerrado definitivamente. Si necesitas ayuda más adelante, puedes crear uno nuevo.'));
@@ -770,6 +783,7 @@ const server = http.createServer(async (req, res) => {
       data.day = selectedDay;
       data.price = selectedDay === 'weekend' ? '75 €' : '69 €';
       const notice = { id: `CL-${Date.now().toString().slice(-6)}`, ...data, status: 'searching', createdAt: new Date().toISOString() };
+    recordNoticeEvent(notice, 'notice_created', 'Aviso creado', `${notice.service} · ${notice.town}`);
     notice.followUpDueAt = new Date(Date.now() + NO_TECHNICIAN_FOLLOW_UP_MS).toISOString();
     notices.push(notice);
     saveAllData();
@@ -781,6 +795,8 @@ const server = http.createServer(async (req, res) => {
     }
       let telegram = { sent: false, reason: 'not_attempted' };
       try { telegram = await sendTelegramNotice(notice); } catch (error) { telegram = { sent: false, reason: 'telegram_error' }; console.error('[telegram]', error.message); }
+      recordNoticeEvent(notice, telegram.sent ? 'telegram_notice_sent' : 'telegram_notice_failed', telegram.sent ? 'Aviso enviado a Telegram' : 'Error al enviar aviso a Telegram', telegram.error || telegram.reason || '');
+      saveAllData();
       return reply(res, 201, { ok: true, notice, telegram });
     } catch (error) { console.error('[api notices]', error.stack || error.message); return reply(res, 500, { ok: false, error: error.message || 'No se pudo crear el aviso' }); }
   }
@@ -802,6 +818,7 @@ const server = http.createServer(async (req, res) => {
         if (notice) {
           notice.status = 'paid';
           notice.paidAt = new Date().toISOString();
+          recordNoticeEvent(notice, 'payment_confirmed', 'Pago confirmado');
           saveAllData();
           const telegramResult = await sendPaidNoticeToTechnician(notice);
           console.log('[telegram] Datos completos enviados por privado al técnico:', telegramResult.privateSent);
@@ -850,6 +867,7 @@ const server = http.createServer(async (req, res) => {
         if (notice && notice.status === 'paid') {
           notice.status = 'completed';
           notice.completedAt = new Date().toISOString();
+          recordNoticeEvent(notice, 'work_completed', 'Trabajo finalizado', `Finalizado por ${notice.technician?.name || 'técnico'}`);
           saveAllData();
           await telegramApi('answerCallbackQuery', { callback_query_id: callback.id, text: 'Trabajo marcado como terminado' });
           await telegramApi('editMessageReplyMarkup', { chat_id: callback.message?.chat?.id, message_id: callback.message?.message_id, reply_markup: { inline_keyboard: [] } });
@@ -876,6 +894,7 @@ const server = http.createServer(async (req, res) => {
               id: eligibility.technician.id, telegramId: callback.from?.id, name: eligibility.technician.name || [callback.from?.first_name, callback.from?.last_name].filter(Boolean).join(' ') || 'Técnico'
             }};
             responses.push(responseRecord);
+            recordNoticeEvent(notice, 'technician_response', 'Respuesta de técnico', `${eligibility.technician.name} · ${eta} min`);
             notice.technicianResponses = responses;
             saveAllData();
             technicianResponses.set(noticeId, responses);
