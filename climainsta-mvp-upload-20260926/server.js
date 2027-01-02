@@ -111,6 +111,7 @@ function technicianEligibility(notice, telegramId) {
   const technician = technicians.find(item => String(item.telegramId || '').trim() === String(telegramId || '').trim());
   if (!technician) return { ok: false, message: 'No estás registrado como técnico en Climainsta.' };
   if (technician.active === false) return { ok: false, message: 'Tu ficha de técnico está inactiva.' };
+  if (technician.operational === false) return { ok: false, message: 'Ahora mismo figuras como no operativo.' };
   const services = String(technician.services || '').split(',').map(normalizedText).filter(Boolean);
   if (!services.includes(normalizedText(notice.service))) return { ok: false, message: `No tienes registrada la especialidad de ${notice.service}.` };
   return { ok: true, technician };
@@ -724,6 +725,7 @@ const server = http.createServer(async (req, res) => {
         services: String(data.services || '').trim(),
         telegramId: String(data.telegramId || '').trim(),
         active: data.active !== false,
+        operational: data.operational === true,
         createdAt: new Date().toISOString()
       };
       if (!technician.name || !technician.phone || !technician.email) return reply(res, 400, { ok: false, error: 'Nombre, teléfono y email son obligatorios' });
@@ -816,6 +818,31 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/telegram/webhook') {
     try {
       const update = await bodyOf(req);
+      const message = update.message;
+      if (message?.chat?.type === 'private' && message.from?.id) {
+        const technician = technicians.find(item => String(item.telegramId || '').trim() === String(message.from.id).trim());
+        if (!technician) {
+          await telegramApi('sendMessage', { chat_id: message.chat.id, text: 'Tu cuenta de Telegram todavía no está vinculada a un técnico de Climainsta. Contacta con administración para registrar tu ID.' });
+          return reply(res, 200, { ok: true });
+        }
+        const command = String(message.text || '').trim().toLowerCase();
+        if (command === '/start' || command === '/operativo' || command === '/no_operativo' || command.includes('estoy operativo') || command.includes('no estoy operativo')) {
+          if (command === '/no_operativo' || command.includes('no estoy operativo')) {
+            technician.operational = false;
+            technician.operationalAt = new Date().toISOString();
+            saveAllData();
+            await telegramApi('sendMessage', { chat_id: message.chat.id, text: '⏸️ Estado actualizado: ahora figuras como no operativo. No podrás responder a nuevos avisos.', reply_markup: { keyboard: [['✅ Estoy operativo']], resize_keyboard: true } });
+          } else if (command === '/operativo' || command.includes('estoy operativo')) {
+            technician.operational = true;
+            technician.operationalAt = new Date().toISOString();
+            saveAllData();
+            await telegramApi('sendMessage', { chat_id: message.chat.id, text: '✅ Estado actualizado: estás operativo y puedes responder a avisos de tus especialidades.', reply_markup: { keyboard: [['⏸️ No estoy operativo']], resize_keyboard: true } });
+          } else {
+            await telegramApi('sendMessage', { chat_id: message.chat.id, text: technician.operational === false ? 'Ahora figuras como no operativo.' : 'Ahora figuras como operativo.', reply_markup: { keyboard: technician.operational === false ? [['✅ Estoy operativo']] : [['⏸️ No estoy operativo']], resize_keyboard: true } });
+          }
+          return reply(res, 200, { ok: true });
+        }
+      }
       const callback = update.callback_query;
       if (callback?.data?.startsWith('finish:')) {
         const [, noticeId] = callback.data.split(':');
