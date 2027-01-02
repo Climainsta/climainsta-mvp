@@ -103,6 +103,19 @@ function noticeIdFromReviewToken(token) {
   return noticeId;
 }
 
+function normalizedText(value) {
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+}
+
+function technicianEligibility(notice, telegramId) {
+  const technician = technicians.find(item => String(item.telegramId || '').trim() === String(telegramId || '').trim());
+  if (!technician) return { ok: false, message: 'No estás registrado como técnico en Climainsta.' };
+  if (technician.active === false) return { ok: false, message: 'Tu ficha de técnico está inactiva.' };
+  const services = String(technician.services || '').split(',').map(normalizedText).filter(Boolean);
+  if (!services.includes(normalizedText(notice.service))) return { ok: false, message: `No tienes registrada la especialidad de ${notice.service}.` };
+  return { ok: true, technician };
+}
+
 async function claimStripeEvent(eventId) {
   if (!eventId) return true;
   if (!databasePool) {
@@ -822,10 +835,16 @@ const server = http.createServer(async (req, res) => {
         const notice = notices.find(item => item.id === noticeId);
         console.log('[telegram webhook] Respuesta recibida para', noticeId, eta, 'min; aviso encontrado:', Boolean(notice));
         if (notice && notice.status === 'searching' && !notice.etaWindowClosed && [15, 30, 45, 60].includes(eta)) {
+          const eligibility = technicianEligibility(notice, callback.from?.id);
+          if (!eligibility.ok) {
+            await telegramApi('answerCallbackQuery', { callback_query_id: callback.id, text: eligibility.message, show_alert: true });
+            console.log('[telegram] Respuesta rechazada para', noticeId, ':', eligibility.message);
+            return reply(res, 200, { ok: true, rejected: true });
+          }
           const responses = technicianResponses.get(noticeId) || [];
           if (!responses.some(item => item.technician.id === callback.from?.id)) {
             const responseRecord = { eta, createdAt: new Date().toISOString(), technician: {
-              id: callback.from?.id, name: [callback.from?.first_name, callback.from?.last_name].filter(Boolean).join(' ') || 'Técnico'
+              id: callback.from?.id, name: eligibility.technician.name || [callback.from?.first_name, callback.from?.last_name].filter(Boolean).join(' ') || 'Técnico'
             }};
             responses.push(responseRecord);
             notice.technicianResponses = responses;
