@@ -365,8 +365,9 @@ async function configureTelegramWebhook() {
 
 function technicianRecordForNotice(notice) {
   const technicianId = notice.technician?.id;
-  if (technicianId === undefined || technicianId === null) return null;
-  return technicians.find(item => String(item.telegramId || '').trim() === String(technicianId).trim()) || null;
+  const telegramId = notice.technician?.telegramId || technicianId;
+  if (technicianId === undefined && telegramId === undefined) return null;
+  return technicians.find(item => String(item.id) === String(technicianId) || String(item.telegramId || '').trim() === String(telegramId).trim()) || null;
 }
 
 async function sendPaidNoticeToTechnician(notice, { notifyGroup = true } = {}) {
@@ -494,8 +495,9 @@ function buildAdminDashboard() {
   for (const notice of notices) {
     const technician = notice.technician;
     if (!technician?.id) continue;
-    const key = String(technician.id);
-    const current = technicianStats.get(key) || { id: technician.id, name: technician.name || 'Técnico', jobs: 0, paid: 0, completed: 0, totalEta: 0 };
+    const registeredTechnician = technicianRecordForNotice(notice);
+    const key = String(registeredTechnician?.id || technician.id);
+    const current = technicianStats.get(key) || { id: key, name: registeredTechnician?.name || technician.name || 'Técnico', jobs: 0, paid: 0, completed: 0, totalEta: 0 };
     current.jobs += 1;
     if (notice.status === 'paid' || notice.status === 'completed') current.paid += 1;
     if (notice.status === 'completed') current.completed += 1;
@@ -844,7 +846,7 @@ const server = http.createServer(async (req, res) => {
           const responses = technicianResponses.get(noticeId) || [];
           if (!responses.some(item => item.technician.id === callback.from?.id)) {
             const responseRecord = { eta, createdAt: new Date().toISOString(), technician: {
-              id: callback.from?.id, name: eligibility.technician.name || [callback.from?.first_name, callback.from?.last_name].filter(Boolean).join(' ') || 'Técnico'
+              id: eligibility.technician.id, telegramId: callback.from?.id, name: eligibility.technician.name || [callback.from?.first_name, callback.from?.last_name].filter(Boolean).join(' ') || 'Técnico'
             }};
             responses.push(responseRecord);
             notice.technicianResponses = responses;
